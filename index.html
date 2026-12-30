@@ -606,7 +606,7 @@ S.Store = (function () {
     return {
       version: DB_VERSION, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
       companies: [], users: [], accounts: [], parties: [], warehouses: [], items: [], openingStock: [],
-      invoices: [], vouchers: [], cheques: [], transfers: [], journal: [], audit: [], meta: {}
+      invoices: [], vouchers: [], cheques: [], transfers: [], journal: [], audit: [], conflicts: [], meta: {}
     };
   }
   store.emptyDb = emptyDb;
@@ -804,7 +804,24 @@ S.Store = (function () {
     if (perm === 'view') return true;
     if (perm === 'edit') return role === 'admin' || role === 'accountant';
     if (perm === 'admin') return role === 'admin';
+    /* changing a document that is already posted and in the books */
+    if (perm === 'posted') return role === 'admin';
+    if (perm === 'delete') return role === 'admin';
     return false;
+  };
+
+  /* a user can be limited to some warehouses; empty means all of them */
+  store.allowedWarehouses = function () {
+    var all = store.rows('warehouses');
+    var u = store.user();
+    if (!u || !u.warehouses || !u.warehouses.length) return all;
+    if (u.role === 'super' || u.role === 'admin') return all;
+    var allow = all.filter(function (w) { return u.warehouses.indexOf(w.id) >= 0; });
+    return allow.length ? allow : all;
+  };
+  store.warehouseAllowed = function (id) {
+    if (!id) return true;
+    return store.allowedWarehouses().some(function (w) { return w.id === id; });
   };
 
   /* ---------- shops: soft delete, nothing vanishes on its own ---------- */
@@ -2138,7 +2155,8 @@ S.UI = (function () {
       return head + '<div class="grpitems ' + (open ? '' : 'closed') + '">' + items.map(function (it) {
         var sub = S.lang === 'ar' ? it.sub : (it.subEn || it.sub);
         return '<a class="item ' + (UI.route === it.k ? 'on' : '') + '" href="#/' + it.k + '" data-nav="' + it.k + '">' +
-          '<span class="ic">' + it.ic + '</span><span class="lbl">' + UI.navLabel(it) + (sub ? '<small>' + S.esc(sub) + '</small>' : '') + '</span></a>';
+          '<span class="ic">' + it.ic + '</span><span class="lbl">' + UI.navLabel(it) + (sub ? '<small>' + S.esc(sub) + '</small>' : '') + '</span>' +
+          (it.k === 'conflicts' ? '<span class="badge warn" id="conflictBadge" style="display:none;margin-inline-start:auto"></span>' : '') + '</a>';
       }).join('') + '</div>';
     }).join('');
     var logo = (co && co.logo) ? '<img src="' + co.logo + '" alt="">' : '<span>' + (co ? S.esc((co.name || '؟').trim().charAt(0)) : 'ش') + '</span>';
@@ -3444,7 +3462,7 @@ S.UI = (function () {
     var isReturn = kind === 'saleReturn' || kind === 'purchaseReturn';
     var items = S.Store.rows('items').filter(function (i) { return i.active !== false; }).sort(function (a, b) { return (a.name || '').localeCompare(b.name || ''); });
     var parties = S.Store.rows('parties').filter(function (p) { return p.kind === (isSale ? 'customer' : 'supplier'); });
-    var whs = S.Store.rows('warehouses');
+    var whs = S.Store.allowedWarehouses();
     var co = S.Store.company();
     var taxRate = Number((co.settings || {}).taxRate || 14);
     var labels = { sale: 'فاتورة مبيعات', purchase: 'فاتورة مشتريات', saleReturn: 'مرتجع مبيعات', purchaseReturn: 'مرتجع مشتريات' };
@@ -3643,6 +3661,15 @@ S.UI = (function () {
       }
       var n = existing ? existing.seq : S.Store.nextNo(kind);
       var invNo = existing ? existing.no : S.Store.docNo(kind, n);
+      if (existing && existing.entryId && !S.Store.can('posted')) {
+        UI.err(S.t('الفاتورة دي مرحّلة ومدرجة في الحسابات — تعديلها محتاج صلاحية مدير. اعمل مرتجع تصحيح بدلها.',
+          'This invoice is posted in the books; changing it needs an admin. Use a correcting return instead.'));
+        return;
+      }
+      if (!S.Store.warehouseAllowed(bg.querySelector('#ivWh') && bg.querySelector('#ivWh').value)) {
+        UI.err(S.t('المخزن ده مش ضمن صلاحياتك', 'That warehouse is outside your permissions'));
+        return;
+      }
       if (existing) { if (existing.entryId) S.Engine.deleteEntry(existing.entryId); S.Store.remove('invoices', existing.id); }
       var inv = S.Store.add('invoices', {
         id: existing ? existing.id : undefined,
@@ -4551,7 +4578,7 @@ S.UI = (function () {
       if (!S.Store.can('edit')) { el.innerHTML = '<div class="notice bad">' + S.t('نقطة البيع تحتاج صلاحية محاسب أو مدير', 'POS needs accountant or admin role') + '</div>'; return; }
       var items = S.Store.rows('items').filter(function (i) { return i.active !== false; });
       var customers = S.Store.rows('parties').filter(function (p) { return p.kind === 'customer'; });
-      var whs = S.Store.rows('warehouses');
+      var whs = S.Store.allowedWarehouses();
       var st = S.Engine.stock();
       el.innerHTML =
         '<div class="pos">' +
@@ -4715,7 +4742,7 @@ S.UI = (function () {
   var UI = S.UI;
 
   function transferForm() {
-    var whs = S.Store.rows('warehouses');
+    var whs = S.Store.allowedWarehouses();
     if (whs.length < 2) { UI.err(S.t('لازم يكون عندك مخزنين على الأقل', 'You need at least two warehouses')); return; }
     var items = S.Store.rows('items').filter(function (i) { return i.active !== false; });
     var st = S.Engine.stock();
@@ -4930,6 +4957,12 @@ S.UI = (function () {
         '</select></div>' +
         '<div class="field"><label>' + S.t('كلمة المرور', 'Password') + (isNew ? '' : ' (' + S.t('اتركها فاضية لعدم التغيير', 'leave blank to keep') + ')') + '</label><input id="uPass" type="password" dir="ltr"></div>' +
         '<div class="checks"><label><input type="checkbox" id="uActive" ' + (u.active !== false ? 'checked' : '') + '> ' + S.t('حساب نشط', 'Active') + '</label></div>' +
+        '<div class="field"><label>' + S.t('المخازن المسموحة', 'Allowed warehouses') + '</label>' +
+        '<div class="small muted" style="margin-bottom:4px">' + S.t('سيبها كلها متعلمة عشان يشوف كل المخازن.', 'Leave all ticked to allow every warehouse.') + '</div>' +
+        '<div class="checks">' + S.Store.rows('warehouses').map(function (w) {
+          var on = !u.warehouses || !u.warehouses.length || u.warehouses.indexOf(w.id) >= 0;
+          return '<label><input type="checkbox" class="uw" value="' + w.id + '" ' + (on ? 'checked' : '') + '> ' + S.esc(w.name) + '</label>';
+        }).join('') + '</div></div>' +
         '</div>',
       footer: '<button class="btn primary" id="uSave">' + S.t('حفظ', 'Save') + '</button><button class="btn" data-close>' + S.t('إلغاء', 'Cancel') + '</button>'
     });
@@ -4941,7 +4974,10 @@ S.UI = (function () {
       if (isNew && pw.length < 4) { UI.err(S.t('كلمة المرور 4 حروف على الأقل', 'Password must be at least 4 characters')); return; }
       var dup = S.Store.db.users.filter(function (x) { return x.username === un && x.id !== u.id; })[0];
       if (dup) { UI.err(S.t('اسم المستخدم محجوز', 'Username already taken')); return; }
-      var patch = { username: un, name: name, role: bg.querySelector('#uRole').value, active: bg.querySelector('#uActive').checked };
+      var boxes = Array.prototype.slice.call(bg.querySelectorAll('.uw'));
+      var picked = boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; });
+      var patch = { username: un, name: name, role: bg.querySelector('#uRole').value, active: bg.querySelector('#uActive').checked,
+                    warehouses: picked.length === boxes.length ? [] : picked };
       if (pw) patch.password = S.hashSync(pw);
       if (isNew) { patch.companyId = S.Store.coId(); S.Store.add('users', patch); S.Store.audit('create', 'user', un, patch.role); }
       else { S.Store.update('users', u.id, patch); S.Store.audit('update', 'user', u.id, patch.role); }
@@ -5647,16 +5683,19 @@ S.Sync = (function () {
       put('openingStock', r[5].map(function (o) { return { id: o.id, companyId: o.company_id, itemId: o.item_id, warehouseId: o.warehouse_id, qty: Number(o.qty), cost: Number(o.cost) }; }));
       var linesByInv = {};
       r[7].forEach(function (l) { (linesByInv[l.invoice_id] = linesByInv[l.invoice_id] || []).push(l); });
-      put('invoices', r[6].map(function (v) {
+      var invRows = r[6].map(function (v) {
         return {
           id: v.id, companyId: v.company_id, kind: v.kind, no: v.doc_no, seq: v.seq, date: v.doc_date, dueDate: v.due_date,
           partyId: v.party_id, warehouseId: v.warehouse_id, payMethod: v.pay_method, discount: Number(v.discount),
           paid: Number(v.paid), notes: v.notes, entryId: v.entry_id,
           docLabel: ({ sale: 'فاتورة مبيعات', purchase: 'فاتورة مشتريات', saleReturn: 'مرتجع مبيعات', purchaseReturn: 'مرتجع مشتريات' })[v.kind] || v.kind,
           totals: { subtotal: Number(v.subtotal), discount: Number(v.discount), tax: Number(v.tax), total: Number(v.total), paid: Number(v.paid), due: S.round2(Number(v.total) - Number(v.paid)) },
-          lines: (linesByInv[v.id] || []).map(function (l) { return { itemId: l.item_id, qty: Number(l.qty), price: Number(l.price), discRate: Number(l.disc_rate), taxRate: Number(l.tax_rate), cost: l.cost == null ? null : Number(l.cost) }; })
+          lines: (linesByInv[v.id] || []).map(function (l) { return { itemId: l.item_id, qty: Number(l.qty), price: Number(l.price), discRate: Number(l.disc_rate), taxRate: Number(l.tax_rate), cost: l.cost == null ? null : Number(l.cost) }; }),
+          _cloudRev: v.updated_at
         };
-      }));
+      });
+      invRows.forEach(function (v) { v._syncedHash = S.Conflict ? S.Conflict.hashInv(v) : null; });
+      put('invoices', invRows);
       put('vouchers', r[8].map(function (v) {
         return { id: v.id, companyId: v.company_id, kind: v.kind, no: v.doc_no, date: v.doc_date, partyId: v.party_id, accountId: v.account_id, amount: Number(v.amount), method: v.method, description: v.description, entryId: v.entry_id };
       }));
@@ -5758,6 +5797,9 @@ S.Sync = (function () {
           return take(v.kind, 0).then(function (r) { v.no = r.no; v.seq = r.n; }).catch(function () { });
         })).then(function () { origSave.call(S.Store); });
       }).then(function () {
+        return S.Conflict.check(cid, invs);
+      }).then(function (safe) {
+      invs = safe;
       return insert('invoices', invs.map(function (v) {
         var c = S.Engine.calcInvoice(v);
         return {
@@ -5778,7 +5820,7 @@ S.Sync = (function () {
           });
           return insert('invoice_lines', lines);
         });
-      });
+      }).then(function () { return S.Conflict.stamp(cid, invs); });
       });
     });
     seq = seq.then(function () {
@@ -5861,6 +5903,11 @@ S.Sync = (function () {
   };
   Y.refresh = function () {
     if (!C.enabled()) return Promise.resolve(false);
+    /* never pull over changes that are still waiting to go up: the pull would
+       replace those rows with the server's older copy */
+    if (Y.hasPending() && navigator.onLine !== false) {
+      return Y.flush(true).then(function () { return Y.refresh(); });
+    }
     C.setStatus('syncing');
     return Y.pull(S.Store.coId()).then(function () {
       /* writing what we just downloaded is not a change to upload */
@@ -6994,6 +7041,575 @@ S.ShopAdmin = (function () {
     sc.__pwa = true;
   }
   setTimeout(installSettings, 0);
+})();
+
+
+/* ===== 72-conflicts.js ===== */
+/* ===== conflicts: two devices edited the same invoice =====
+   Before a push overwrites a document, the app asks the server whether that row
+   moved since we last synced. If it did, the push stops for that row, both
+   versions are kept, and the shop decides on the conflicts screen. */
+S.Conflict = (function () {
+  var UI = S.UI, C = S.Cloud;
+  var X = {};
+
+  /* what "the same invoice" means when comparing two copies */
+  X.hashInv = function (v) {
+    if (!v) return '';
+    return JSON.stringify([
+      v.no || '', v.date || '', v.partyId || '', v.payMethod || '',
+      Number(v.paid || 0), Number(v.discount || 0),
+      (v.lines || []).map(function (l) {
+        return [l.itemId || '', Number(l.qty || 0), Number(l.price || 0), Number(l.discRate || 0), Number(l.taxRate || 0)];
+      })
+    ]);
+  };
+
+  X.list = function (cid) {
+    var db = S.Store.db;
+    if (!db) return [];
+    db.conflicts = db.conflicts || [];
+    cid = cid || S.Store.coId();
+    return db.conflicts.filter(function (c) { return c.companyId === cid; });
+  };
+  X.count = function () { return X.list().length; };
+
+  function saveQuiet() {
+    if (S.Store.persistNow) S.Store.persistNow(); else S.Store.save();
+  }
+
+  X.add = function (cid, items) {
+    var db = S.Store.db;
+    if (!db) return 0;
+    db.conflicts = db.conflicts || [];
+    var added = 0;
+    items.forEach(function (it) {
+      if (db.conflicts.some(function (c) { return c.id === it.id && c.companyId === cid; })) return;
+      db.conflicts.push({
+        companyId: cid, id: it.id, kind: 'invoice', at: new Date().toISOString(),
+        local: it.local, cloud: it.cloud,
+        localUser: (S.Store.user() || {}).name || '', cloudUser: ''
+      });
+      added++;
+    });
+    if (added) {
+      saveQuiet();
+      try {
+        UI.toast(S.t('فيه فاتورة اتعدلت من جهازين — افتح «تعارضات المزامنة» واختار.',
+          'An invoice was edited on two devices. Open "Sync conflicts" and choose.'), 'warn', 7000);
+      } catch (e) { }
+      X.paintBadge();
+    }
+    return added;
+  };
+
+  X.paintBadge = function () {
+    var n = X.count();
+    var el = document.getElementById('conflictBadge');
+    if (el) { el.textContent = n ? String(n) : ''; el.style.display = n ? '' : 'none'; }
+  };
+
+  /* called by the push, returns the invoices that are safe to upload */
+  X.check = function (cid, invs) {
+    var dirty = invs.filter(function (v) { return v._cloudRev && v._syncedHash && X.hashInv(v) !== v._syncedHash; });
+    if (!dirty.length) return Promise.resolve(invs);
+    var ids = dirty.map(function (v) { return v.id; }).join(',');
+    return C.rest('/rest/v1/invoices?select=id,doc_no,total,paid,updated_at&company_id=eq.' + cid + '&id=in.(' + ids + ')')
+      .then(function (rows) {
+        var by = {};
+        (rows || []).forEach(function (r) { by[r.id] = r; });
+        var conflicts = [];
+        var keep = invs.filter(function (v) {
+          var c = by[v.id];
+          if (!c) return true;                                  /* gone from the server: upload it */
+          if (String(c.updated_at) === String(v._cloudRev)) return true;  /* nobody else touched it */
+          conflicts.push({ id: v.id, local: S.clone(v), cloud: c });
+          return false;
+        });
+        if (conflicts.length) X.add(cid, conflicts);
+        return keep;
+      }).catch(function () { return invs; });   /* a failed check must not block selling */
+  };
+
+  /* remember the server revision of what we just uploaded */
+  X.stamp = function (cid, invs) {
+    if (!invs.length) return Promise.resolve();
+    var ids = invs.map(function (v) { return v.id; }).join(',');
+    return C.rest('/rest/v1/invoices?select=id,updated_at&company_id=eq.' + cid + '&id=in.(' + ids + ')')
+      .then(function (rows) {
+        var by = {};
+        (rows || []).forEach(function (r) { by[r.id] = r; });
+        invs.forEach(function (v) {
+          var r = by[v.id];
+          if (r) { v._cloudRev = r.updated_at; v._syncedHash = X.hashInv(v); }
+        });
+        saveQuiet();
+      }).catch(function () { });
+  };
+
+  /* ---------- resolutions ---------- */
+  X.keepMine = function (c) {
+    var v = S.Store.byId('invoices', c.id);
+    if (!v) return X.drop(c, S.t('الفاتورة مش موجودة على الجهاز', 'The invoice is not on this device'));
+    /* forget the recorded revision so the next push overwrites the server row */
+    v._cloudRev = null; v._syncedHash = null;
+    X.remove(c.id);
+    S.Store.save();
+    /* upload the copy, then pull so the original goes back to the server's version */
+    if (S.Sync) S.Sync.flush(true).then(function () { return S.Sync.refresh(); });
+    UI.ok(S.t('نسختك هتترفع وتحل محل نسخة السحابة', 'Your version will be uploaded over the cloud copy'));
+  };
+
+  X.keepTheirs = function (c) {
+    X.remove(c.id);
+    if (S.Sync) S.Sync.refresh();
+    UI.ok(S.t('تم الاحتفاظ بنسخة السحابة', 'The cloud version is kept'));
+  };
+
+  X.keepBoth = function (c) {
+    var v = S.Store.byId('invoices', c.id);
+    if (!v) return X.drop(c, S.t('الفاتورة مش موجودة على الجهاز', 'The invoice is not on this device'));
+    /* the cloud keeps the original number; the local edit becomes a new document */
+    var copy = S.clone(v);
+    copy.id = S.uid('inv');
+    var kind = v.kind;
+    var n = S.Store.nextNo(kind);
+    copy.no = S.Store.docNo(kind, n); copy.seq = n;
+    copy.notes = (copy.notes ? copy.notes + ' — ' : '') + S.t('نسخة من فاتورة اتعدلت على جهازين', 'copy of an invoice edited on two devices');
+    copy._cloudRev = null; copy._syncedHash = null;
+    S.Store.db.invoices.push(copy);
+    /* drop the stale local original: the pull below brings back the server's copy */
+    S.Store.remove('invoices', v.id);
+    X.remove(c.id);
+    S.Store.save();
+    /* upload the copy, then pull so the original goes back to the server's version */
+    if (S.Sync) S.Sync.flush(true).then(function () { return S.Sync.refresh(); });
+    UI.ok(S.t('النسختين محفوظتين: نسخة السحابة برقمها، ونسختك برقم جديد ', 'Both kept: the cloud copy under its number, yours under a new number ') + copy.no);
+  };
+
+  X.remove = function (id) {
+    var db = S.Store.db;
+    if (!db) return;
+    db.conflicts = (db.conflicts || []).filter(function (c) { return c.id !== id; });
+    saveQuiet();
+    X.paintBadge();
+  };
+  X.drop = function (c, msg) { X.remove(c.id); if (msg) UI.err(msg); };
+
+  /* ---------- screen ---------- */
+  S.Screens.conflicts = {
+    title: 'تعارضات المزامنة',
+    render: function (el) {
+      var items = X.list();
+      var html = UI.pageHead(S.t('تعارضات المزامنة', 'Sync conflicts'),
+        items.length ? '<button class="btn" id="cfRefresh">⬇ ' + S.t('نزّل آخر نسخة من السحابة', 'Pull the latest') + '</button>' : '',
+        S.t('لما فاتورة تتعدل من جهازين قبل ما يتزامنوا، مفيش نسخة بتضيع — انت اللي بتختار.', 'When one invoice is edited on two devices before they sync, nothing is lost: you choose.'));
+
+      if (!items.length) {
+        el.innerHTML = html + '<div class="card"><div class="card-b"><div class="notice ok small">✓ ' +
+          S.t('مفيش تعارضات دلوقتي. كل الأجهزة متزامنة.', 'No conflicts right now. Every device is in sync.') + '</div></div></div>';
+        X.paintBadge();
+        return;
+      }
+
+      function money(n) { return S.fmtMoney ? S.fmtMoney(n) : Number(n || 0).toFixed(2); }
+      function lines(v) {
+        return (v.lines || []).map(function (l) {
+          var it = S.Store.byId('items', l.itemId);
+          return '<li>' + S.esc(it ? it.name : l.itemId) + ' — ' + S.L(l.qty) + ' × ' + money(l.price) + '</li>';
+        }).join('');
+      }
+      html += items.map(function (c) {
+        var lv = c.local, cv = c.cloud;
+        return '<div class="card" style="margin-bottom:12px"><div class="card-h"><h2>' +
+          S.t('فاتورة ', 'Invoice ') + S.esc(lv.no || '') + '</h2>' +
+          '<span class="badge warn">' + S.fmtDateTime(new Date(c.at)) + '</span></div><div class="card-b">' +
+          '<div class="grid g2">' +
+          '<div><div class="small muted">' + S.t('نسختك (الجهاز ده)', 'Your copy (this device)') + '</div>' +
+          '<div class="kv"><dt>' + S.t('الرقم', 'Number') + '</dt><dd>' + S.esc(lv.no || '') + '</dd>' +
+          '<dt>' + S.t('التاريخ', 'Date') + '</dt><dd>' + S.fmtDate(lv.date || '') + '</dd>' +
+          '<dt>' + S.t('الإجمالي', 'Total') + '</dt><dd>' + money(lv.totals ? lv.totals.total : 0) + '</dd>' +
+          '<dt>' + S.t('المدفوع', 'Paid') + '</dt><dd>' + money(lv.paid) + '</dd></div>' +
+          '<ul class="small" style="padding-inline-start:16px">' + lines(lv) + '</ul></div>' +
+          '<div><div class="small muted">' + S.t('نسخة السحابة (جهاز تاني)', 'Cloud copy (another device)') + '</div>' +
+          '<div class="kv"><dt>' + S.t('الرقم', 'Number') + '</dt><dd>' + S.esc(cv.doc_no || '') + '</dd>' +
+          '<dt>' + S.t('آخر تعديل', 'Last change') + '</dt><dd>' + S.fmtDateTime(new Date(cv.updated_at)) + '</dd>' +
+          '<dt>' + S.t('الإجمالي', 'Total') + '</dt><dd>' + money(cv.total) + '</dd>' +
+          '<dt>' + S.t('المدفوع', 'Paid') + '</dt><dd>' + money(cv.paid) + '</dd></div></div>' +
+          '</div>' +
+          '<div class="toolbar" style="margin-top:12px">' +
+          '<button class="btn primary" data-cf-mine="' + c.id + '">✔ ' + S.t('احتفظ بنسختي', 'Keep mine') + '</button>' +
+          '<button class="btn" data-cf-theirs="' + c.id + '">☁ ' + S.t('استخدم نسخة السحابة', 'Use the cloud copy') + '</button>' +
+          '<button class="btn" data-cf-both="' + c.id + '">＋ ' + S.t('احتفظ بالاتنين', 'Keep both') + '</button>' +
+          '</div></div></div>';
+      }).join('');
+      el.innerHTML = html;
+      var byId = function (id) { return items.filter(function (c) { return c.id === id; })[0]; };
+      el.querySelectorAll('[data-cf-mine]').forEach(function (b) { b.onclick = function () { X.keepMine(byId(b.getAttribute('data-cf-mine'))); UI.render(); }; });
+      el.querySelectorAll('[data-cf-theirs]').forEach(function (b) { b.onclick = function () { X.keepTheirs(byId(b.getAttribute('data-cf-theirs'))); UI.render(); }; });
+      el.querySelectorAll('[data-cf-both]').forEach(function (b) { b.onclick = function () { X.keepBoth(byId(b.getAttribute('data-cf-both'))); UI.render(); }; });
+      var rf = el.querySelector('#cfRefresh'); if (rf) rf.onclick = function () { S.Sync.refresh().then(function () { UI.render(); }); };
+      X.paintBadge();
+    }
+  };
+
+  /* nav entry + badge, right after the sync screen */
+  setTimeout(function () {
+    var added = false;
+    UI.NAV.forEach(function (g) {
+      g.items.forEach(function (it, i) {
+        if (it.k === 'sync' && !added) {
+          g.items.splice(i + 1, 0, { k: 'conflicts', ar: 'تعارضات المزامنة', en: 'Sync conflicts', sub: 'مين عدّل إيه', subEn: 'who changed what', ic: '⚠️' });
+          added = true;
+        }
+      });
+    });
+    if (!added) UI.NAV[UI.NAV.length - 1].items.push({ k: 'conflicts', ar: 'تعارضات المزامنة', en: 'Sync conflicts', sub: 'مين عدّل إيه', subEn: 'who changed what', ic: '⚠️' });
+    X.paintBadge();
+    setInterval(X.paintBadge, 5000);
+  }, 0);
+
+  return X;
+})();
+
+
+/* ===== 73-archive.js ===== */
+/* ===== yearly archive: close a year, keep it, and trim the working set =====
+   Archiving rolls every account, customer, supplier and item balance forward to
+   the closing position of the chosen year end, then removes the documents that
+   belong to that year. The archive file holds those documents, so a restore puts
+   the year back exactly as it was. */
+S.Archive = (function () {
+  var UI = S.UI;
+  var A = {};
+  var KEY = 'archives_v1';
+
+  A.list = function () { return S.Idb.get(KEY).then(function (v) { return (v && v.items) || []; }); };
+  function saveList(items) { return S.Idb.set(KEY, { items: items }); }
+
+  A.yearEnd = function (year) { return year + '-12-31'; };
+
+  A.preview = function (until) {
+    var st = S.Store;
+    var inv = st.rows('invoices').filter(function (v) { return v.date <= until; });
+    var vou = st.rows('vouchers').filter(function (v) { return v.date <= until; });
+    var che = st.rows('cheques').filter(function (v) { return (v.date || v.dueDate) <= until; });
+    var tr = st.rows('transfers').filter(function (v) { return v.date <= until; });
+    var jv = st.rows('journal').filter(function (v) { return v.date <= until; });
+    var keepInv = st.rows('invoices').length - inv.length;
+    return {
+      until: until, invoices: inv.length, vouchers: vou.length, cheques: che.length,
+      transfers: tr.length, journal: jv.length, remainingInvoices: keepInv
+    };
+  };
+
+  function trialSnapshot(until) {
+    var E = S.Engine;
+    var tb = E.trialBalance(null, until);
+    var by = {};
+    (tb.rows || []).forEach(function (r) {
+      by[r.id] = { debit: S.round2(r.closing > 0 ? r.closing : 0), credit: S.round2(r.closing < 0 ? -r.closing : 0), closing: S.round2(r.closing) };
+    });
+    var st = E.stock();
+    return { totals: tb.totals, by: by, stock: { qty: st.qty, avg: st.avg, byWh: st.byWh, value: st.value } };
+  }
+
+  A.run = function (until, opts) {
+    opts = opts || {};
+    var st = S.Store, E = S.Engine, cid = st.coId();
+    if (!cid) return { ok: false, error: S.t('افتح متجر الأول', 'Open a shop first') };
+    var co = st.company();
+    var pv = A.preview(until);
+    if (!pv.invoices && !pv.vouchers && !pv.journal) return { ok: false, error: S.t('مفيش حركة في السنة دي', 'Nothing in that year') };
+    var before = trialSnapshot(until);
+    var coa = (co.settings && co.settings.acc) || {};
+    var skipAcc = [coa.ar, coa.ap, coa.inventory];
+
+    /* ---- the archive itself ---- */
+    var pick = function (coll, dateFn) {
+      return st.rows(coll).filter(function (r) { return dateFn(r) <= until; }).map(function (r) { return S.clone(r); });
+    };
+    var archive = {
+      format: 'shamel-archive-1', createdAt: new Date().toISOString(), until: until,
+      company: S.clone(co),
+      users: st.rows('users').map(function (u) { return S.clone(u); }),
+      accounts: st.rows('accounts').map(function (a) { return S.clone(a); }),
+      parties: st.rows('parties').map(function (p) { return S.clone(p); }),
+      warehouses: st.rows('warehouses').map(function (w) { return S.clone(w); }),
+      items: st.rows('items').map(function (i) { return S.clone(i); }),
+      openingStock: st.rows('openingStock').map(function (o) { return S.clone(o); }),
+      invoices: pick('invoices', function (v) { return v.date; }),
+      vouchers: pick('vouchers', function (v) { return v.date; }),
+      cheques: pick('cheques', function (v) { return v.date || v.dueDate; }),
+      transfers: pick('transfers', function (v) { return v.date; }),
+      journal: pick('journal', function (v) { return v.date; }),
+      counts: pv
+    };
+
+    /* ---- roll the balances forward ---- */
+    var bal = E.balances(null, until);
+    st.rows('accounts').forEach(function (a) {
+      if (a.isGroup) return;
+      if (skipAcc.indexOf(a.code) >= 0) return;          /* AR/AP/stock come from parties and stock */
+      var r = bal[a.id]; if (!r) return;
+      var c = S.round2(r.closing);
+      a.opening = Math.abs(c);
+      a.openingSide = c >= 0 ? 'D' : 'C';
+    });
+    st.rows('parties').forEach(function (p) {
+      var b = S.round2(E.partyBalance(p.id, until));
+      p.opening = Math.abs(b);
+    });
+    /* stock at the year end becomes the new opening stock */
+    var stock = before.stock;
+    var oldOpen = st.rows('openingStock').map(function (o) { return o.id; });
+    st.db.openingStock = st.db.openingStock.filter(function (o) { return o.companyId !== cid; });
+    var madeRows = [];
+    Object.keys(stock.byWh).forEach(function (k) {
+      var q = stock.byWh[k];
+      if (!q) return;
+      var parts = k.split('|');
+      var row = {
+        id: S.uid('ops'), companyId: cid, itemId: parts[0], warehouseId: parts[1] || null,
+        qty: S.round2(q), cost: stock.avg[parts[0]] || 0
+      };
+      st.db.openingStock.push(row);
+      madeRows.push(row);
+    });
+    /* the inventory account must land on its book figure to the piastre: the
+       average cost carried in the stock rows is rounded, so the difference goes
+       onto the row with the largest quantity */
+    var invId = E.acc('inventory');
+    var invClosing = bal[invId] ? S.round2(bal[invId].closing) : 0;
+    var made = S.round2(madeRows.reduce(function (n, r) { return n + r.qty * r.cost; }, 0));
+    var diff = S.round2(invClosing - made);
+    if (Math.abs(diff) > 0.004 && madeRows.length) {
+      var big = madeRows.slice().sort(function (a, b) { return Math.abs(b.qty) - Math.abs(a.qty); })[0];
+      if (big.qty) big.cost = (big.qty * big.cost + diff) / big.qty;
+    }
+
+    /* ---- trim the working set ---- */
+    var removed = { invoices: 0, vouchers: 0, cheques: 0, transfers: 0, journal: 0 };
+    var goneIds = { invoices: [], vouchers: [], cheques: [], transfers: [], journal: [] };
+    ['invoices', 'vouchers', 'cheques', 'transfers', 'journal'].forEach(function (coll) {
+      var keep = [];
+      st.rows(coll).forEach(function (r) {
+        var d = (coll === 'cheques') ? (r.date || r.dueDate) : r.date;
+        if (d <= until) { removed[coll]++; goneIds[coll].push(r.id); }
+        else keep.push(r);
+      });
+      st.db[coll] = st.db[coll].filter(function (r) { return r.companyId !== cid; }).concat(keep);
+    });
+
+    /* ---- prove the books still balance the same way ---- */
+    var after = trialSnapshot(until);
+    var problems = [];
+    Object.keys(before.by).forEach(function (accId) {
+      var b = before.by[accId], a = after.by[accId] || { closing: 0 };
+      if (Math.abs(b.closing - a.closing) > 0.05) problems.push({ accountId: accId, before: b.closing, after: a.closing });
+    });
+    Object.keys(stock.qty).forEach(function (itemId) {
+      var q1 = S.round2(stock.qty[itemId] || 0), q2 = S.round2(after.stock.qty[itemId] || 0);
+      if (Math.abs(q1 - q2) > 0.001) problems.push({ itemId: itemId, before: q1, after: q2 });
+    });
+    if (problems.length && !opts.force) {
+      /* put everything back the way it was before touching anything */
+      st.db.openingStock = st.db.openingStock.filter(function (o) { return o.companyId !== cid; })
+        .concat(archive.openingStock);
+      archive.accounts.forEach(function (a) {
+        var cur = st.byId('accounts', a.id);
+        if (cur) { cur.opening = a.opening; cur.openingSide = a.openingSide; }
+      });
+      archive.parties.forEach(function (p) {
+        var cur = st.byId('parties', p.id);
+        if (cur) cur.opening = p.opening;
+      });
+      ['invoices', 'vouchers', 'cheques', 'transfers', 'journal'].forEach(function (coll) {
+        st.db[coll] = st.db[coll].filter(function (r) { return r.companyId !== cid; }).concat(archive[coll]);
+      });
+      st.save();
+      return { ok: false, error: S.t('الأرصدة مش متطابقة بعد الأرشفة، فاتلغت العملية ومفيش حاجة اتغيرت', 'Balances did not match after archiving, so nothing was changed'), problems: problems.slice(0, 8) };
+    }
+
+    st.save();
+    if (st.persistNow) st.persistNow();
+    archive.totals = { before: before.totals, after: after.totals };
+    archive.removed = removed;
+    A.store(archive).then(function () { if (S.Sync && S.Cloud.enabled()) A.pushDeletes(goneIds); });
+    return { ok: true, archive: archive, before: before, after: after, removed: removed };
+  };
+
+  A.store = function (archive) {
+    return A.list().then(function (items) {
+      items.unshift({ id: S.uid('arc'), at: archive.createdAt, until: archive.until, name: (archive.company || {}).name || '',
+        invoices: archive.counts.invoices, size: JSON.stringify(archive).length, data: archive });
+      return saveList(items.slice(0, 12));
+    });
+  };
+
+  /* the trimmed documents must go from the server too, or the next pull brings them back */
+  A.pushDeletes = function (ids) {
+    var cid = S.Store.coId();
+    var chain = Promise.resolve();
+    ['journal_lines', 'journal_entries'].forEach(function () { });
+    if (ids.journal && ids.journal.length) {
+      chain = chain.then(function () { return S.Cloud.rest('/rest/v1/journal_lines?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+      chain = chain.then(function () { return S.Cloud.rest('/rest/v1/journal_entries?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+    }
+    if (ids.invoices && ids.invoices.length) {
+      chain = chain.then(function () { return S.Cloud.rest('/rest/v1/invoice_lines?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+      chain = chain.then(function () { return S.Cloud.rest('/rest/v1/invoices?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+    }
+    if (ids.vouchers && ids.vouchers.length) chain = chain.then(function () { return S.Cloud.rest('/rest/v1/vouchers?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+    if (ids.cheques && ids.cheques.length) chain = chain.then(function () { return S.Cloud.rest('/rest/v1/cheques?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+    if (ids.transfers && ids.transfers.length) {
+      chain = chain.then(function () { return S.Cloud.rest('/rest/v1/transfer_lines?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+      chain = chain.then(function () { return S.Cloud.rest('/rest/v1/transfers?company_id=eq.' + cid, { method: 'DELETE' }).catch(function () { }); });
+    }
+    return chain.then(function () { return S.Sync.flush(true); });
+  };
+
+  A.download = function (archive) {
+    var json = JSON.stringify(archive);
+    var name = 'shamel-archive-' + (archive.until || '').slice(0, 10) + '.json';
+    S.downloadText(name, json, 'application/json');
+    return name;
+  };
+
+  A.restore = function (archive) {
+    var st = S.Store, cid = st.coId();
+    var a = archive || null;
+    if (!a || a.format !== 'shamel-archive-1') throw new Error(S.t('ملف أرشيف غير صالح', 'Not a valid archive file'));
+    /* put the year's documents back */
+    ['invoices', 'vouchers', 'cheques', 'transfers', 'journal'].forEach(function (coll) {
+      var have = {};
+      (st.db[coll] || []).forEach(function (r) { have[r.id] = 1; });
+      (a[coll] || []).forEach(function (r) { if (!have[r.id]) st.db[coll].push(S.clone(r)); });
+    });
+    /* and undo the rolled-forward openings */
+    (a.accounts || []).forEach(function (x) {
+      var cur = st.byId('accounts', x.id);
+      if (cur) { cur.opening = x.opening; cur.openingSide = x.openingSide; }
+    });
+    (a.parties || []).forEach(function (x) {
+      var cur = st.byId('parties', x.id);
+      if (cur) cur.opening = x.opening;
+    });
+    st.db.openingStock = (st.db.openingStock || []).filter(function (o) { return o.companyId !== cid; })
+      .concat((a.openingStock || []).map(function (o) { return S.clone(o); }));
+    st.save();
+    if (st.persistNow) st.persistNow();
+    if (S.Sync && S.Cloud.enabled()) S.Sync.flush(true);
+    return true;
+  };
+
+  /* ---------- screen ---------- */
+  S.Screens.archive = {
+    title: 'أرشفة سنة',
+    render: function (el) {
+      var years = [];
+      var st = S.Store;
+      var dates = st.rows('invoices').map(function (v) { return v.date; }).filter(Boolean).sort();
+      var oldest = dates.length ? Number(dates[0].slice(0, 4)) : new Date().getFullYear();
+      var now = new Date().getFullYear();
+      for (var y = now; y >= oldest; y--) years.push(y);
+      var html = UI.pageHead(S.t('أرشفة سنة', 'Yearly archive'),
+        '<button class="btn" id="arcFile">⬆ ' + S.t('استعادة من ملف أرشيف', 'Restore from an archive file') + '</button>',
+        S.t('تقفل سنة: الملف بيتحفظ بكل مستنداتها، والبرنامج بيبدأ السنة الجديدة بأرصدة آخر السنة — من غير ما الأرقام تتغير.',
+          'Close a year: the file keeps every document of it, and the new year starts from that closing position, with the same numbers.'));
+      html += '<div class="card"><div class="card-h"><h2>' + S.t('السنة اللي عايز تقفلها', 'The year to close') + '</h2></div><div class="card-b">' +
+        '<div class="formrow"><div class="field"><label>' + S.t('السنة', 'Year') + '</label><select id="arcYear">' +
+        years.map(function (y) { return '<option value="' + y + '">' + y + '</option>'; }).join('') + '</select></div>' +
+        '<div class="field" style="align-self:end"><button class="btn primary" id="arcGo">📦 ' + S.t('اعمل الأرشيف واقفل السنة', 'Archive and close the year') + '</button></div></div>' +
+        '<div id="arcPreview" class="small muted"></div></div></div>';
+      html += '<div class="card" style="margin-top:14px"><div class="card-h"><h2>' + S.t('أرشيفات محفوظة على الجهاز', 'Archives on this device') + '</h2></div>' +
+        '<div class="card-b" id="arcList"><div class="small muted">…</div></div></div>';
+      el.innerHTML = html;
+
+      function paintPreview() {
+        var y = el.querySelector('#arcYear').value;
+        var pv = A.preview(A.yearEnd(y));
+        el.querySelector('#arcPreview').innerHTML = S.t('هيتحفظ في الأرشيف: ', 'Goes into the archive: ') +
+          pv.invoices + S.t(' فاتورة، ', ' invoices, ') + pv.vouchers + S.t(' سند، ', ' vouchers, ') +
+          pv.journal + S.t(' قيد، ', ' entries, ') + pv.transfers + S.t(' تحويل. ', ' transfers. ') +
+          S.t('هيفضل في البرنامج: ', 'Stays in the app: ') + pv.remainingInvoices + S.t(' فاتورة.', ' invoices.');
+      }
+      el.querySelector('#arcYear').onchange = paintPreview;
+      paintPreview();
+
+      el.querySelector('#arcGo').onclick = function () {
+        var y = el.querySelector('#arcYear').value;
+        var until = A.yearEnd(y);
+        var pv = A.preview(until);
+        UI.confirm(S.t('هتقفل سنة ', 'Close the year ') + y + S.t('؟ ', '? ') +
+          pv.invoices + S.t(' فاتورة و', ' invoices and ') + pv.journal + S.t(' قيد هيتشالوا من الشاشات ويتحفظوا في ملف الأرشيف، والأرصدة هتبدأ من آخر ', ' entries move into the archive file, and balances roll to the end of ') + y + '.',
+          function () {
+            var r = A.run(until);
+            if (!r.ok) { UI.err(r.error); return; }
+            var name = A.download(r.archive);
+            UI.ok(S.t('اتقفلت السنة. الأرشيف اتنزّل: ', 'Year closed. Archive downloaded: ') + name);
+            UI.render();
+          }, { yes: S.t('اقفل السنة', 'Close the year') });
+      };
+
+      el.querySelector('#arcFile').onclick = function () {
+        var inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json,application/json';
+        inp.onchange = function () {
+          var f = inp.files[0]; if (!f) return;
+          var fr = new FileReader();
+          fr.onload = function () {
+            try {
+              var obj = JSON.parse(fr.result);
+              A.restore(obj);
+              UI.ok(S.t('تم استرجاع السنة من الأرشيف', 'The year is restored'));
+              UI.mount();
+            } catch (e) { UI.err(e.message); }
+          };
+          fr.readAsText(f);
+        };
+        inp.click();
+      };
+
+      A.list().then(function (items) {
+        var box = el.querySelector('#arcList');
+        if (!items.length) { box.innerHTML = '<div class="notice info small">' + S.t('مفيش أرشيفات لسه.', 'No archives yet.') + '</div>'; return; }
+        box.innerHTML = '<div class="tbl-wrap"><table class="tbl"><thead><tr><th>' + S.t('السنة', 'Year') + '</th><th>' + S.t('المتجر', 'Shop') + '</th><th>' + S.t('فواتير', 'Invoices') + '</th><th>' + S.t('الحجم', 'Size') + '</th><th></th></tr></thead><tbody>' +
+          items.map(function (a) {
+            return '<tr><td>' + String(a.until).slice(0, 4) + '</td><td>' + S.esc(a.name) + '</td><td class="num">' + a.invoices + '</td>' +
+              '<td class="num">' + Math.round((a.size || 0) / 1024) + ' KB</td><td>' +
+              '<button class="btn sm" data-arcdl="' + a.id + '">⬇ ' + S.t('نزّل', 'Download') + '</button>' +
+              '<button class="btn sm" data-arcrs="' + a.id + '">↺ ' + S.t('استعادة', 'Restore') + '</button></td></tr>';
+          }).join('') + '</tbody></table></div>';
+        box.querySelectorAll('[data-arcdl]').forEach(function (b) {
+          b.onclick = function () { var it = items.filter(function (x) { return x.id === b.getAttribute('data-arcdl'); })[0]; if (it) A.download(it.data); };
+        });
+        box.querySelectorAll('[data-arcrs]').forEach(function (b) {
+          b.onclick = function () {
+            var it = items.filter(function (x) { return x.id === b.getAttribute('data-arcrs'); })[0];
+            if (!it) return;
+            UI.confirm(S.t('استعادة السنة ', 'Restore the year ') + String(it.until).slice(0, 4) + S.t(' هترجّع مستنداتها وأرصدتها زي ما كانت. تكمل؟', ' puts its documents and balances back as they were. Continue?'), function () {
+              try { A.restore(it.data); UI.ok(S.t('تم الاسترجاع', 'Restored')); UI.mount(); } catch (e) { UI.err(e.message); }
+            }, { yes: S.t('استعيد', 'Restore') });
+          };
+        });
+      });
+    }
+  };
+
+  setTimeout(function () {
+    var added = false;
+    UI.NAV.forEach(function (g) {
+      g.items.forEach(function (it) {
+        if (it.k === 'backup' && !added) {
+          g.items.push({ k: 'archive', ar: 'أرشفة سنة', en: 'Yearly archive', sub: 'إقفال السنة', subEn: 'close a year', ic: '📦' });
+          added = true;
+        }
+      });
+    });
+    if (!added) UI.NAV[UI.NAV.length - 1].items.push({ k: 'archive', ar: 'أرشفة سنة', en: 'Yearly archive', sub: 'إقفال السنة', subEn: 'close a year', ic: '📦' });
+  }, 0);
+
+  return A;
 })();
 
 </script>
