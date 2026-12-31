@@ -5841,7 +5841,9 @@ S.Sync = (function () {
             var c = S.Engine.calcInvoice(v);
             (c.lines || []).forEach(function (l, i) {
               var row = { company_id: cid, invoice_id: v.id, item_id: l.itemId, qty: l.qty, price: l.price, disc_rate: l.discRate || 0, tax_rate: l.taxRate || 0, net: l.netAfter, tax: l.tax, cost: l.costUsed != null ? l.costUsed : (l.cost != null ? l.cost : null), position: i };
-              if (Y.batchCols !== false) { row.batch_no = l.batchNo || null; row.expiry = l.expiry || null; }
+              /* the calculated line does not carry the batch: take it from the invoice line */
+              var src = (v.lines || [])[i] || {};
+              if (Y.batchCols !== false) { row.batch_no = src.batchNo || null; row.expiry = src.expiry || null; }
               lines.push(row);
             });
           });
@@ -7672,6 +7674,13 @@ S.Batches = (function () {
     var st = S.Store;
     var items = {};
     st.rows('items').forEach(function (i) { items[i.id] = i; });
+    /* an item counts as tracked if it is flagged, or if any line already carries
+       a batch number — that keeps batches working on a device that pulled the
+       data from the cloud before the item flag was synced */
+    var hasBatchLine = {};
+    st.rows('invoices').forEach(function (v) {
+      (v.lines || []).forEach(function (l) { if (l.batchNo) hasBatchLine[l.itemId] = 1; });
+    });
     var invs = st.rows('invoices').slice().sort(function (a, b) {
       return (a.date || '') < (b.date || '') ? -1 : (a.date || '') > (b.date || '') ? 1 : 0;
     });
@@ -7691,7 +7700,8 @@ S.Batches = (function () {
       var incoming = (v.kind === 'purchase' || v.kind === 'saleReturn');
       (v.lines || []).forEach(function (l) {
         var it = items[l.itemId];
-        if (!it || !it.trackBatches) return;
+        if (!it) return;
+        if (!it.trackBatches && !hasBatchLine[l.itemId]) return;
         var qty = Number(l.qty || 0);
         if (incoming) {
           var b = get(l.itemId, l.batchNo, l.expiry);
@@ -7825,6 +7835,164 @@ S.Batches = (function () {
   }, 0);
 
   return B;
+})();
+
+
+/* ===== 76-thermal.js ===== */
+/* ===== thermal receipt (58mm / 80mm) =====
+   A till printer is fed a page sized to the paper roll, not an A4 sheet: the
+   receipt is laid out at the roll width and printed through an iframe with
+   @page size set to the roll, which is what an 80mm driver expects. */
+S.Thermal = (function () {
+  var UI = S.UI;
+  var T = {};
+
+  T.width = function () {
+    var co = S.Store.company() || {};
+    var w = Number((co.settings || {}).receiptWidth || 80);
+    return w === 58 ? 58 : 80;
+  };
+  T.mm = function () { return T.width() + 'mm'; };
+
+  function money(n) { return S.num(Number(n || 0)); }
+
+  T.html = function (inv) {
+    var co = S.Store.company() || {};
+    var st = co.settings || {};
+    var w = T.width();
+    var calc = inv.totals || S.Engine.calcInvoice(inv);
+    var party = inv.partyId ? S.Store.byId('parties', inv.partyId) : null;
+    var user = S.Store.user();
+    var lines = (inv.lines || []).map(function (l) {
+      var it = S.Store.byId('items', l.itemId) || {};
+      var c = (calc.lines || []).filter(function (x, i) { return i === (inv.lines || []).indexOf(l); })[0] || {};
+      var total = c.netAfter != null ? c.netAfter : Number(l.qty) * Number(l.price);
+      return '<div class="ln"><div class="nm">' + S.esc(it.name || '') + '</div>' +
+        '<div class="row"><span>' + S.qty(l.qty) + ' × ' + money(l.price) + '</span><span>' + money(total) + '</span></div></div>';
+    }).join('');
+    var head = st.receiptHeader || co.name || '';
+    var foot = st.receiptFooter || S.t('شكراً لتعاملكم معنا', 'Thank you');
+    return '<div class="thermal" dir="rtl" style="width:' + (w - 8) + 'mm;font-size:' + (w === 58 ? '10px' : '11.5px') + '">' +
+      '<div class="c b shop">' + S.esc(head) + '</div>' +
+      (co.phone ? '<div class="c">' + S.esc(co.phone) + '</div>' : '') +
+      (co.taxNo ? '<div class="c small">' + S.t('ض.ر ', 'Tax no ') + S.esc(co.taxNo) + '</div>' : '') +
+      '<div class="hr"></div>' +
+      '<div class="row"><span>' + S.esc((inv.docLabel || S.t('فاتورة', 'Invoice')) + ' ' + (inv.no || '')) + '</span><span>' + S.fmtDate(inv.date || '') + '</span></div>' +
+      '<div class="row"><span>' + S.t('الكاشير', 'Cashier') + ': ' + S.esc((user && user.name) || '') + '</span><span>' + new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) + '</span></div>' +
+      (party ? '<div class="row"><span>' + S.esc(party.name) + '</span></div>' : '') +
+      '<div class="hr"></div>' + lines + '<div class="hr"></div>' +
+      '<div class="row"><span>' + S.t('الإجمالي قبل الضريبة', 'Subtotal') + '</span><span>' + money(calc.subtotal) + '</span></div>' +
+      (Number(calc.discount) ? '<div class="row"><span>' + S.t('خصم', 'Discount') + '</span><span>-' + money(calc.discount) + '</span></div>' : '') +
+      '<div class="row"><span>' + S.t('ض.ق.م', 'VAT') + '</span><span>' + money(calc.tax) + '</span></div>' +
+      '<div class="row b total"><span>' + S.t('الإجمالي', 'TOTAL') + '</span><span>' + money(calc.total) + '</span></div>' +
+      '<div class="row"><span>' + S.t('المدفوع', 'Paid') + '</span><span>' + money(calc.paid) + '</span></div>' +
+      (Number(calc.paid) > Number(calc.total) ? '<div class="row"><span>' + S.t('الباقي', 'Change') + '</span><span>' + money(Number(calc.paid) - Number(calc.total)) + '</span></div>' : '') +
+      '<div class="hr"></div><div class="c small">' + S.esc(foot) + '</div>' +
+      '<div class="c small">' + S.esc(inv.no || '') + '</div>' +
+      '</div>';
+  };
+
+  var CSS = '.thermal{font-family:"Cairo","Segoe UI",Tahoma,sans-serif;color:#000;line-height:1.45;padding:2mm}' +
+    '.thermal .c{text-align:center}.thermal .b{font-weight:800}.thermal .shop{font-size:1.25em}' +
+    '.thermal .small{font-size:.85em}.thermal .row{display:flex;justify-content:space-between;gap:4px}' +
+    '.thermal .ln{margin:1.5mm 0}.thermal .nm{font-weight:700}.thermal .hr{border-top:1px dashed #000;margin:1.5mm 0}' +
+    '.thermal .total{font-size:1.15em}';
+
+  /* print through a page sized to the roll; the browser's own dialog still applies
+     if the user wants a PDF or another printer */
+  T.print = function (inv) {
+    if (!inv) return false;
+    var html = T.html(inv);
+    var w = T.width();
+    var f = document.getElementById('thermalframe');
+    if (!f) { f = document.createElement('iframe'); f.id = 'thermalframe'; f.style.cssText = 'position:fixed;inset:0;width:0;height:0;border:0'; document.body.appendChild(f); }
+    var doc = f.contentDocument || f.contentWindow.document;
+    doc.open();
+    doc.write('<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><title>' + S.esc(inv.no || 'receipt') + '</title>' +
+      '<style>@page{size:' + w + 'mm auto;margin:0}html,body{margin:0;padding:0;background:#fff}' + CSS + '</style></head><body>' + html + '</body></html>');
+    doc.close();
+    setTimeout(function () {
+      try { f.contentWindow.focus(); f.contentWindow.print(); }
+      catch (e) {
+        /* no printer or print blocked: the receipt is still on screen to be shared */
+        UI.err(S.t('مفيش طباعة متاحة من المتصفح ده. الإيصال معروض، وتقدر تصوّره أو تبعته.', 'Printing is not available in this browser. The receipt is on screen; you can screenshot or share it.'));
+      }
+    }, 200);
+    return true;
+  };
+
+  /* a small preview + the width switch, inside Settings */
+  T.card = function () {
+    var w = T.width();
+    var co = S.Store.company() || {};
+    var st = co.settings || {};
+    return '<div class="card" style="margin-top:14px"><div class="card-h"><h2>' + S.t('الإيصال الحراري', 'Thermal receipt') + '</h2></div><div class="card-b">' +
+      '<div class="formrow">' +
+      '<div class="field"><label>' + S.t('عرض الورق', 'Paper width') + '</label><select id="thW">' +
+      '<option value="80" ' + (w === 80 ? 'selected' : '') + '>80mm</option>' +
+      '<option value="58" ' + (w === 58 ? 'selected' : '') + '>58mm</option></select></div>' +
+      '<div class="field"><label>' + S.t('اسم المحل على الإيصال', 'Name on the receipt') + '</label><input id="thHead" value="' + S.esc(st.receiptHeader || co.name || '') + '"></div>' +
+      '<div class="field"><label>' + S.t('عبارة آخر الإيصال', 'Footer line') + '</label><input id="thFoot" value="' + S.esc(st.receiptFooter || '') + '" placeholder="' + S.t('شكراً لتعاملكم معنا', 'Thank you') + '"></div>' +
+      '</div>' +
+      '<div class="small muted" style="margin:8px 0">' + S.t('الإيصال بيطلع بعرض الرول، وبكده أي طابعة 80mm أو 58mm تطبعه صح من غير ما تقص الورق.',
+        'The receipt is laid out at the roll width, so an 80mm or 58mm printer prints it without trimming.') + '</div>' +
+      '<button class="btn" id="thTest">🖨 ' + S.t('معاينة وطباعة إيصال تجريبي', 'Preview a test receipt') + '</button>' +
+      '</div></div>';
+  };
+
+  T.bindCard = function (el) {
+    var w = el.querySelector('#thW'); if (!w) return;
+    var save = function () {
+      var co = S.Store.company(); co.settings = co.settings || {};
+      co.settings.receiptWidth = Number(w.value || 80);
+      co.settings.receiptHeader = el.querySelector('#thHead').value.trim();
+      co.settings.receiptFooter = el.querySelector('#thFoot').value.trim();
+      S.Store.save();
+    };
+    w.onchange = save;
+    el.querySelector('#thHead').onchange = save;
+    el.querySelector('#thFoot').onchange = save;
+    el.querySelector('#thTest').onclick = function () {
+      var inv = S.Store.rows('invoices').slice(-1)[0];
+      if (!inv) { UI.err(S.t('اعمل فاتورة الأول', 'Make an invoice first')); return; }
+      T.print(inv);
+    };
+  };
+
+  setTimeout(function () {
+    var sc = S.Screens.settings;
+    if (!sc || sc.__thermal) return;
+    var orig = sc.render;
+    sc.render = function (el) {
+      orig.call(sc, el);
+      var wrap = document.createElement('div');
+      wrap.innerHTML = T.card();
+      el.appendChild(wrap);
+      T.bindCard(el);
+    };
+    sc.__thermal = true;
+  }, 0);
+
+  /* the print dialog offers the roll as well as A4 */
+  var origPrint = UI.printInvoice;
+  UI.printInvoice = function (id, silent) {
+    var inv = S.Store.byId('invoices', id);
+    if (inv && !silent && inv.kind === 'sale') {
+      return UI.modal({
+        title: S.t('طباعة', 'Print'), size: 'sm',
+        body: '<p>' + S.t('تحب تطبع إيه؟', 'What would you like to print?') + '</p>',
+        footer: '<button class="btn primary" id="pTh">🧾 ' + S.t('إيصال حراري ', 'Thermal ') + T.width() + 'mm</button>' +
+          '<button class="btn" id="pA4b">A4</button>'
+        , onMount: function (bg) {
+          bg.querySelector('#pTh').onclick = function () { UI.closeModal(); T.print(inv); };
+          bg.querySelector('#pA4b').onclick = function () { UI.closeModal(); if (origPrint) origPrint(id); };
+        }
+      });
+    }
+    return origPrint ? origPrint(id, silent) : null;
+  };
+
+  return T;
 })();
 
 </script>
