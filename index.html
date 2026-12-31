@@ -2947,6 +2947,8 @@ S.UI = (function () {
         '<div class="field"><label>' + S.t('سعر البيع', 'Sale price') + '</label><input id="itPrice" type="number" step="0.01" dir="ltr" value="' + Number(it.price || 0) + '"></div>' +
         '<div class="field"><label>' + S.t('ض.ق.م %', 'VAT %') + '</label><input id="itTax" type="number" step="0.01" dir="ltr" value="' + Number(it.taxRate || 0) + '"></div>' +
         '<div class="field"><label>' + S.t('حد إعادة الطلب', 'Reorder level') + '</label><input id="itReorder" type="number" step="1" dir="ltr" value="' + Number(it.reorder || 0) + '"></div></div>' +
+        '<div class="checks"><label><input type="checkbox" id="itBatch" ' + (it.trackBatches ? 'checked' : '') + '> ' +
+        S.t('بتتبع دفعات وصلاحية (أغذية وأدوية)', 'Track batches and expiry (food, pharmacy)') + '</label></div>' +
         '<div class="checks"><label><input type="checkbox" id="itActive" ' + (it.active !== false ? 'checked' : '') + '> ' + S.t('صنف نشط', 'Active') + '</label></div>' +
         '</div>',
       footer: '<button class="btn primary" id="itSave">' + S.t('حفظ', 'Save') + '</button>' +
@@ -2966,6 +2968,7 @@ S.UI = (function () {
         unit: bg.querySelector('#itUnit').value.trim() || 'قطعة', category: bg.querySelector('#itCat').value.trim(),
         cost: Number(bg.querySelector('#itCost').value || 0), price: Number(bg.querySelector('#itPrice').value || 0),
         taxRate: Number(bg.querySelector('#itTax').value || 0), reorder: Number(bg.querySelector('#itReorder').value || 0),
+        trackBatches: !!bg.querySelector('#itBatch').checked,
         active: bg.querySelector('#itActive').checked
       };
       if (!isNew && patch.unit !== it.unit) {
@@ -3471,7 +3474,9 @@ S.UI = (function () {
         S.esc(i.code + ' · ' + i.name) + '</option>';
     }).join('');
     var lineRow = function () {
-      return '<tr class="ln"><td><select class="li">' + itemOpts + '</select></td>' +
+      return '<tr class="ln"><td><select class="li">' + itemOpts + '</select>' +
+        '<div class="bwrap" style="display:none;margin-top:4px"><input class="lb" placeholder="' + S.t('رقم الدفعة', 'batch') + '" style="width:47%;display:inline-block">' +
+        '<input class="le" type="date" title="' + S.t('تاريخ الصلاحية', 'expiry') + '" style="width:47%;display:inline-block;margin-inline-start:4%"></div></td>' +
         '<td class="n" style="width:82px"><input class="lq" type="number" step="0.001" dir="ltr" style="text-align:end" value="1"></td>' +
         '<td class="n" style="width:96px"><input class="lp" type="number" step="0.01" dir="ltr" style="text-align:end" value="0"></td>' +
         '<td class="n" style="width:72px"><input class="ld" type="number" step="0.01" dir="ltr" style="text-align:end" value="0"></td>' +
@@ -3517,9 +3522,12 @@ S.UI = (function () {
       bg.querySelectorAll('.ln').forEach(function (tr) {
         var sel = tr.querySelector('.li');
         if (!sel.value) return;
+        var itm = S.Store.byId('items', sel.value) || {};
         out.push({
           itemId: sel.value, qty: Number(tr.querySelector('.lq').value || 0), price: Number(tr.querySelector('.lp').value || 0),
-          discRate: Number(tr.querySelector('.ld').value || 0), taxRate: Number(tr.querySelector('.lt').value || 0)
+          discRate: Number(tr.querySelector('.ld').value || 0), taxRate: Number(tr.querySelector('.lt').value || 0),
+          batchNo: itm.trackBatches ? ((tr.querySelector('.lb') || {}).value || '').trim() : '',
+          expiry: itm.trackBatches ? ((tr.querySelector('.le') || {}).value || '') : ''
         });
       });
       return out;
@@ -3559,7 +3567,21 @@ S.UI = (function () {
     lines.addEventListener('click', function (e) {
       if (e.target.classList.contains('lnDel')) { e.target.closest('tr').remove(); recalc(); }
     });
-    bg.querySelector('#ivAdd').onclick = function () { lines.insertAdjacentHTML('beforeend', lineRow()); recalc(); };
+    var batchToggle = function (tr) {
+      var sel = tr.querySelector('.li'); if (!sel) return;
+      var it = S.Store.byId('items', sel.value) || {};
+      var wrap = tr.querySelector('.bwrap');
+      if (wrap) wrap.style.display = it.trackBatches ? '' : 'none';
+    };
+    bg.querySelector('#ivAdd').onclick = function () {
+      lines.insertAdjacentHTML('beforeend', lineRow());
+      var trs = bg.querySelectorAll('.ln');
+      batchToggle(trs[trs.length - 1]);
+      recalc();
+    };
+    lines.addEventListener('change', function (e) {
+      if (e.target && e.target.classList.contains('li')) batchToggle(e.target.closest('tr'));
+    });
     bg.querySelector('#ivDisc').addEventListener('input', recalc);
     bg.querySelector('#ivPaid').addEventListener('input', recalc);
     bg.querySelector('#ivPay').addEventListener('change', function (e) {
@@ -3574,10 +3596,13 @@ S.UI = (function () {
         lines.insertAdjacentHTML('beforeend', lineRow());
         var tr = bg.querySelectorAll('.ln')[bg.querySelectorAll('.ln').length - 1];
         tr.querySelector('.li').value = l.itemId;
+        if (tr.querySelector('.lb')) tr.querySelector('.lb').value = l.batchNo || '';
+        if (tr.querySelector('.le')) tr.querySelector('.le').value = l.expiry || '';
         tr.querySelector('.lq').value = l.qty;
         tr.querySelector('.lp').value = l.price;
         tr.querySelector('.ld').value = l.discRate || 0;
         tr.querySelector('.lt').value = l.taxRate || 0;
+        batchToggle(tr);
       });
     }
     if (!bg.querySelectorAll('.ln').length) lines.insertAdjacentHTML('beforeend', lineRow());
@@ -5690,7 +5715,7 @@ S.Sync = (function () {
           paid: Number(v.paid), notes: v.notes, entryId: v.entry_id,
           docLabel: ({ sale: 'فاتورة مبيعات', purchase: 'فاتورة مشتريات', saleReturn: 'مرتجع مبيعات', purchaseReturn: 'مرتجع مشتريات' })[v.kind] || v.kind,
           totals: { subtotal: Number(v.subtotal), discount: Number(v.discount), tax: Number(v.tax), total: Number(v.total), paid: Number(v.paid), due: S.round2(Number(v.total) - Number(v.paid)) },
-          lines: (linesByInv[v.id] || []).map(function (l) { return { itemId: l.item_id, qty: Number(l.qty), price: Number(l.price), discRate: Number(l.disc_rate), taxRate: Number(l.tax_rate), cost: l.cost == null ? null : Number(l.cost) }; }),
+          lines: (linesByInv[v.id] || []).map(function (l) { return { itemId: l.item_id, qty: Number(l.qty), price: Number(l.price), discRate: Number(l.disc_rate), taxRate: Number(l.tax_rate), cost: l.cost == null ? null : Number(l.cost), batchNo: l.batch_no || '', expiry: l.expiry || '' }; }),
           _cloudRev: v.updated_at
         };
       });
@@ -5815,10 +5840,22 @@ S.Sync = (function () {
           invs.forEach(function (v) {
             var c = S.Engine.calcInvoice(v);
             (c.lines || []).forEach(function (l, i) {
-              lines.push({ company_id: cid, invoice_id: v.id, item_id: l.itemId, qty: l.qty, price: l.price, disc_rate: l.discRate || 0, tax_rate: l.taxRate || 0, net: l.netAfter, tax: l.tax, cost: l.costUsed != null ? l.costUsed : (l.cost != null ? l.cost : null), position: i });
+              var row = { company_id: cid, invoice_id: v.id, item_id: l.itemId, qty: l.qty, price: l.price, disc_rate: l.discRate || 0, tax_rate: l.taxRate || 0, net: l.netAfter, tax: l.tax, cost: l.costUsed != null ? l.costUsed : (l.cost != null ? l.cost : null), position: i };
+              if (Y.batchCols !== false) { row.batch_no = l.batchNo || null; row.expiry = l.expiry || null; }
+              lines.push(row);
             });
           });
-          return insert('invoice_lines', lines);
+          return insert('invoice_lines', lines).catch(function (e) {
+            /* the batch columns are optional: if the database does not have them
+               yet, drop them and keep syncing everything else */
+            if (Y.batchCols !== false && e && (e.status === 400 || e.status === 404)) {
+              Y.batchCols = false;
+              try { S.Idb.set('sync_flags', { batchCols: false }); } catch (e2) { }
+              var stripped = lines.map(function (r) { var c = {}; Object.keys(r).forEach(function (k) { if (k !== 'batch_no' && k !== 'expiry') c[k] = r[k]; }); return c; });
+              return insert('invoice_lines', stripped);
+            }
+            throw e;
+          });
         });
       }).then(function () { return S.Conflict.stamp(cid, invs); });
       });
@@ -5871,8 +5908,11 @@ S.Sync = (function () {
   /* ---------- queue ---------- */
   Y.pending = false;
   Y.loadState = function () {
-    return S.Idb.get(Y.dirtyKey).then(function (v) { Y.pending = !!v; return Y.pending; })
-      .catch(function () { return Y.pending; });
+    return Promise.all([S.Idb.get(Y.dirtyKey), S.Idb.get('sync_flags')]).then(function (r) {
+      Y.pending = !!r[0];
+      if (r[1] && r[1].batchCols === false) Y.batchCols = false;
+      return Y.pending;
+    }).catch(function () { return Y.pending; });
   };
   Y.markDirty = function () {
     if (!C.enabled()) return;
@@ -7610,6 +7650,181 @@ S.Archive = (function () {
   }, 0);
 
   return A;
+})();
+
+
+/* ===== 75-batches.js ===== */
+/* ===== batches and expiry =====
+   A tracked item carries a batch number and an expiry date on its purchase line.
+   Sales take the oldest expiry first, so what is left per batch is what the shop
+   still holds. Nothing here changes the accounting: it is a lens on the invoices. */
+S.Batches = (function () {
+  var UI = S.UI;
+  var B = {};
+
+  B.tracked = function () {
+    return S.Store.rows('items').filter(function (i) { return i.trackBatches; });
+  };
+
+  /* per item+batch: what came in, what went out, what is left, and when it expires */
+  B.list = function (opts) {
+    opts = opts || {};
+    var st = S.Store;
+    var items = {};
+    st.rows('items').forEach(function (i) { items[i.id] = i; });
+    var invs = st.rows('invoices').slice().sort(function (a, b) {
+      return (a.date || '') < (b.date || '') ? -1 : (a.date || '') > (b.date || '') ? 1 : 0;
+    });
+    var batches = {};   /* key = itemId|batchNo */
+    var order = [];
+    function key(itemId, batchNo) { return itemId + '|' + (batchNo || ''); }
+    function get(itemId, batchNo, expiry) {
+      var k = key(itemId, batchNo);
+      if (!batches[k]) {
+        batches[k] = { itemId: itemId, item: items[itemId] || {}, batchNo: batchNo || '', expiry: expiry || '', inQty: 0, outQty: 0, remaining: 0, lastIn: '', moves: 0 };
+        order.push(k);
+      }
+      if (expiry && (!batches[k].expiry || expiry < batches[k].expiry)) batches[k].expiry = expiry;
+      return batches[k];
+    }
+    invs.forEach(function (v) {
+      var incoming = (v.kind === 'purchase' || v.kind === 'saleReturn');
+      (v.lines || []).forEach(function (l) {
+        var it = items[l.itemId];
+        if (!it || !it.trackBatches) return;
+        var qty = Number(l.qty || 0);
+        if (incoming) {
+          var b = get(l.itemId, l.batchNo, l.expiry);
+          b.inQty = S.round2(b.inQty + qty);
+          b.remaining = S.round2(b.remaining + qty);
+          if (!b.lastIn || (v.date || '') > b.lastIn) b.lastIn = v.date || '';
+          b.moves++;
+        } else {
+          /* outgoing: the named batch if the cashier picked one, else oldest expiry first */
+          var left = qty;
+          if (l.batchNo) {
+            var named = get(l.itemId, l.batchNo, l.expiry);
+            var take = Math.min(left, named.remaining);
+            named.outQty = S.round2(named.outQty + take);
+            named.remaining = S.round2(named.remaining - take);
+            left = S.round2(left - take);
+          }
+          var pool = order.map(function (k) { return batches[k]; })
+            .filter(function (b) { return b.itemId === l.itemId && b.remaining > 0; })
+            .sort(function (a, b) { return String(a.expiry || '9999').localeCompare(String(b.expiry || '9999')); });
+          pool.forEach(function (b) {
+            if (left <= 0) return;
+            var take2 = Math.min(left, b.remaining);
+            b.outQty = S.round2(b.outQty + take2);
+            b.remaining = S.round2(b.remaining - take2);
+            left = S.round2(left - take2);
+          });
+          if (left > 0) {   /* sold more than the batches show: keep the shortfall visible */
+            var miss = get(l.itemId, '', '');
+            miss.outQty = S.round2(miss.outQty + left);
+            miss.remaining = S.round2(miss.remaining - left);
+          }
+        }
+      });
+    });
+    var out = order.map(function (k) { return batches[k]; });
+    if (opts.onlyLeft) out = out.filter(function (b) { return b.remaining > 0.0001; });
+    if (opts.itemId) out = out.filter(function (b) { return b.itemId === opts.itemId; });
+    return out;
+  };
+
+  B.daysLeft = function (expiry) {
+    if (!expiry) return null;
+    var d = Math.floor((new Date(expiry + 'T23:59:59').getTime() - Date.now()) / 86400000);
+    return d;
+  };
+  B.state = function (b, warnDays) {
+    var d = B.daysLeft(b.expiry);
+    if (d == null) return 'none';
+    if (d < 0) return 'expired';
+    if (d <= (warnDays || 30)) return 'soon';
+    return 'ok';
+  };
+  B.expiring = function (days) {
+    return B.list({ onlyLeft: true }).filter(function (b) {
+      var s = B.state(b, days);
+      return s === 'expired' || s === 'soon';
+    });
+  };
+
+  /* ---------- screen ---------- */
+  S.Screens.batches = {
+    title: 'الدفعات والصلاحية',
+    render: function (el) {
+      var warnDays = Number((S.Store.company().settings || {}).expiryWarnDays || 30);
+      var rows = B.list({ onlyLeft: true }).sort(function (a, b) {
+        return String(a.expiry || '9999').localeCompare(String(b.expiry || '9999'));
+      });
+      var expired = rows.filter(function (b) { return B.state(b, warnDays) === 'expired'; });
+      var soon = rows.filter(function (b) { return B.state(b, warnDays) === 'soon'; });
+      var value = rows.reduce(function (n, b) { return n + b.remaining * Number(b.item.cost || 0); }, 0);
+
+      var html = UI.pageHead(S.t('الدفعات والصلاحية', 'Batches and expiry'),
+        '<button class="btn" id="btWarn">⏰ ' + S.t('تنبيه قبل الانتهاء بـ', 'Warn me ') + '<span>' + warnDays + '</span>' + S.t(' يوم', ' days') + '</button>',
+        S.t('كل دفعة دخلت المخزن برقمها وتاريخ صلاحيتها، والبيع بيمشي على الأقرب انتهاءً الأول.',
+          'Every batch that entered stock, with its expiry; sales take the nearest expiry first.'));
+      html += '<div class="grid g3" style="margin-bottom:14px">' +
+        '<div class="kpi"><div class="lbl">' + S.t('دفعات فيها رصيد', 'Batches in stock') + '</div><div class="val">' + rows.length + '</div></div>' +
+        '<div class="kpi"><div class="lbl">' + S.t('قربت تنتهي', 'Expiring soon') + '</div><div class="val" style="color:#b45309">' + soon.length + '</div></div>' +
+        '<div class="kpi"><div class="lbl">' + S.t('منتهية', 'Expired') + '</div><div class="val" style="color:#b91c1c">' + expired.length + '</div></div>' +
+        '</div>';
+      if (!rows.length) {
+        html += '<div class="card"><div class="card-b"><div class="notice info small">' +
+          S.t('مفيش دفعات لسه. علّم على الصنف «بتتبع دفعات وصلاحية» من شاشة الأصناف، وبعدها اكتب رقم الدفعة وتاريخ الصلاحية في فاتورة الشراء.',
+            'No batches yet. Tick "Track batches and expiry" on the item, then enter the batch number and expiry on the purchase invoice.') + '</div></div></div>';
+      } else {
+        html += '<div class="card"><div class="card-b"><div class="tbl-wrap"><table class="tbl"><thead><tr>' +
+          '<th>' + S.t('الصنف', 'Item') + '</th><th>' + S.t('الدفعة', 'Batch') + '</th><th>' + S.t('الصلاحية', 'Expiry') + '</th>' +
+          '<th>' + S.t('دخل', 'In') + '</th><th>' + S.t('خرج', 'Out') + '</th><th>' + S.t('الباقي', 'Left') + '</th><th>' + S.t('الحالة', 'State') + '</th></tr></thead><tbody>' +
+          rows.map(function (b) {
+            var s = B.state(b, warnDays), d = B.daysLeft(b.expiry);
+            var chip = s === 'expired' ? '<span class="badge bad">' + S.t('منتهية', 'expired') + '</span>'
+              : s === 'soon' ? '<span class="badge warn">' + S.t('فاضل ', '') + d + S.t(' يوم', ' days') + '</span>'
+              : s === 'ok' ? '<span class="badge ok">' + S.t('سليمة', 'ok') + '</span>' : '<span class="badge">—</span>';
+            return '<tr><td><b>' + S.esc(b.item.name || '') + '</b></td><td class="mono small">' + S.esc(b.batchNo || '—') + '</td>' +
+              '<td>' + (b.expiry ? S.fmtDate(b.expiry) : '—') + '</td>' +
+              '<td class="num">' + S.qty(b.inQty) + '</td><td class="num">' + S.qty(b.outQty) + '</td>' +
+              '<td class="num"><b>' + S.qty(b.remaining) + '</b></td><td>' + chip + '</td></tr>';
+          }).join('') + '</tbody></table></div></div></div>';
+        if (expired.length || soon.length) {
+          html += '<div class="card" style="margin-top:12px"><div class="card-b"><div class="notice ' + (expired.length ? 'bad' : 'warn') + ' small">' +
+            S.t('قيمة الدفعات اللي فيها رصيد: ', 'Value of stock sitting in batches: ') + S.money(value) +
+            (expired.length ? ' · ' + S.t('فيه دفعات منتهية لازم تتشال من الرف.', 'some batches have expired and should leave the shelf.') : '') +
+            '</div></div></div>';
+        }
+      }
+      el.innerHTML = html;
+      var wb = el.querySelector('#btWarn');
+      if (wb) wb.onclick = function () {
+        var v = prompt(S.t('تنبيه قبل الانتهاء بكام يوم؟', 'Warn how many days before expiry?'), String(warnDays));
+        if (v == null) return;
+        var n = Math.max(1, Math.min(365, Number(v) || 30));
+        var co = S.Store.company(); co.settings = co.settings || {}; co.settings.expiryWarnDays = n;
+        S.Store.save(); UI.render();
+      };
+    }
+  };
+
+  /* nav entry + a count of what needs attention */
+  setTimeout(function () {
+    var added = false;
+    UI.NAV.forEach(function (g) {
+      g.items.forEach(function (it, i) {
+        if (it.k === 'items' && !added) {
+          g.items.splice(i + 1, 0, { k: 'batches', ar: 'الدفعات والصلاحية', en: 'Batches', sub: 'تواريخ الانتهاء', subEn: 'expiry dates', ic: '🏷️' });
+          added = true;
+        }
+      });
+    });
+    if (!added) UI.NAV[UI.NAV.length - 1].items.push({ k: 'batches', ar: 'الدفعات والصلاحية', en: 'Batches', sub: 'تواريخ الانتهاء', subEn: 'expiry dates', ic: '🏷️' });
+  }, 0);
+
+  return B;
 })();
 
 </script>
